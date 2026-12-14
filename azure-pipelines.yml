@@ -1,0 +1,89 @@
+trigger: none
+
+parameters:
+  - name: environment
+    displayName: 'Target Environment'
+    type: string
+    default: 'dev'
+    values:
+      - dev
+      - qa
+      - prod
+
+  - name: serviceConnection
+    displayName: 'Azure Service Connection'
+    type: string
+    default: 'azure-spn-vayuops'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  workingDir: '$(System.DefaultWorkingDirectory)/environment/${{ parameters.environment }}'
+
+stages:
+  # Stage 1: Linting, Secret Scanning & IaC Security (no cloud credentials exposed)
+  - stage: LintAndSecurity
+    displayName: 'Lint & Security Scan (${{ parameters.environment }})'
+    jobs:
+      - job: OpenSourceChecks
+        displayName: 'TFLint, Gitleaks & TFSec'
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - bash: |
+              terraform fmt -check -recursive
+            displayName: 'Terraform Format Check'
+
+          - bash: |
+              curl -s https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+              tflint --init
+              tflint --chdir="$(workingDir)" --recursive
+            displayName: 'Run TFLint'
+
+          - bash: |
+              GITLEAKS_VERSION="8.21.2"
+              curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+              tar -xzf gitleaks.tar.gz gitleaks
+              sudo mv gitleaks /usr/local/bin/
+              rm -f gitleaks.tar.gz
+              gitleaks detect --source="$(System.DefaultWorkingDirectory)" --no-banner --verbose
+            displayName: 'Run Gitleaks (Secret Scan)'
+
+          - bash: |
+              curl -sSL https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+              tfsec $(System.DefaultWorkingDirectory) --no-color
+            displayName: 'Run TFSec (IaC Security)'
+
+  # Stage 2: Terraform Init & Plan (isolated with Azure Service Connection)
+  - stage: TerraformPlan
+    displayName: 'Terraform Init & Plan (${{ parameters.environment }})'
+    dependsOn: LintAndSecurity
+    jobs:
+      - job: InitAndPlan
+        displayName: 'Init and Plan'
+        steps:
+          - task: AzureCLI@2
+            displayName: 'Terraform Init & Plan'
+            inputs:
+              azureSubscription: '${{ parameters.serviceConnection }}'
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              addSpnToEnvironment: true
+              workingDirectory: '$(workingDir)'
+              inlineScript: |
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_CLIENT_SECRET="$servicePrincipalKey"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+                terraform init -reconfigure
+                terraform validate
+                terraform plan -var-file="terraform.tfvars" -out=tfplan
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish Plan Artifact'
+            inputs:
+              targetPath: '$(workingDir)/tfplan'
+              artifact: 'tfplan-${{ parameters.environment }}'
